@@ -1,6 +1,6 @@
 # Per-tenant storage for a property service
 
-コードが前提です。1 tenant を 1 private bucket に割り当てます。修繕依頼、入居者向け書類、点検リマインダーは業務に沿った object key にします。Infrai は storage と tenant credential の制御を、単一の `INFRAI_API_KEY`、同じ base URL、そして小さな REST client でまとめて扱えます。
+The code is the argument. One tenant becomes one private bucket. Maintenance requests, tenant documents, and inspection reminders get domain-shaped object keys. Infrai supplies storage and tenant credential control through a single `INFRAI_API_KEY`, the same base URL, and one small REST client.
 
 ```bash
 npm install
@@ -10,7 +10,7 @@ npm test
 npm run demo
 ```
 
-このドリルでは、最初の object 操作前に tenant bucket を新規作成し、その tenant の credential を発行し、presigned PUT URL を作り、対応する offboarding コマンドまで実行します。最後に期待するイベントは次です。
+The drill creates a fresh tenant bucket before its first object operation, issues that tenant's credential, mints a presigned PUT URL, then exercises the paired offboarding command. Expected final event:
 
 ```json
 {
@@ -19,49 +19,49 @@ npm run demo
 }
 ```
 
-## この境界にした理由
+## The boundary I chose
 
-以前なら S3 と IAM を組み合わせていました。ただ、個人開発のプロダクトでは、その分離のせいで tenant の退去処理が別々のハンドラに割れやすい。ここでは lifecycle の境界を 1 つに寄せています。
+I used to reach for S3 plus IAM here. For a solo product, that split makes tenant departure too easy to implement in two unrelated handlers. This service has one lifecycle boundary instead:
 
-- `POST /tenants`で決定的な tenant bucket を作成し、その後に credential を作成します。
-- `POST /uploads`は検証済みの業務レコードを受け取り、10 分有効な presigned PUT URL を返します。クライアントはその URL に `PUT`で bytes を送ります。
-- `POST /offboarding`は bucket deletion と credential revocation を 1 コマンドとして実行し、両方の call が完了してから完了を返します。
+- `POST /tenants` creates the deterministic tenant bucket, then creates its credential.
+- `POST /uploads` accepts a validated business record and returns a ten-minute presigned PUT URL. The client uploads the bytes to that URL with `PUT`.
+- `POST /offboarding` runs bucket deletion and credential revocation as one command and reports completion only after both calls complete.
 
-storage と `account.keys`には同じ key と base URL を使います。この service の中で別の cloud credential は持ちません。いっぽう `account.keys.create`が返す tenant credential は別物です。平文が見えるのは 1 回だけ。provisioning 時に secret manager へ保存してください。後から再取得はできません。
+The same key and base URL are used for storage and `account.keys`; there is no second cloud credential inside this service. The tenant credential returned by `account.keys.create` is different: its plaintext appears once. Store it in your secret manager at provisioning time because it cannot be fetched again.
 
-bucket 名は tenant ID から導出します。なので provisioning の retry は同じ名前の resource に収束します。object key には業務種別を含めるので、operator は lookup table なしで `maintenance-request/leak-204`か `inspection-reminder/annual-fire-alarm`かを判別できます。
+The bucket name is derived from the tenant ID. That makes provisioning retries converge on the same named resource. Object keys carry the business type, so an operator can distinguish `maintenance-request/leak-204` from `inspection-reminder/annual-fire-alarm` without a lookup table.
 
-## テストしておくべき request shape
+## Request shape worth testing
 
-このテストは配線ではなく判断を固定します。tenant `tenant-north-12` と maintenance record `leak-204` を与えたとき、tenant bucket と key `maintenance-request/leak-204` が安定して出ることを確認します。あわせて、offboarding コマンドが bucket deletion と credential revocation の両方を発行することも証明します。
+The focused test locks down the decision rather than the plumbing. Given tenant `tenant-north-12` and maintenance record `leak-204`, it expects a stable tenant bucket and key `maintenance-request/leak-204`. It also proves that the offboarding command schedules both the bucket deletion and credential revocation.
 
 ```bash
 npm test
 ```
 
-request body は厳格な Zod schema です。未知の property は reject します。Infrai の envelope は HTTP status を見る前に decode します。通常の reject は元の client status を維持します。rate limit は `Retry-After` を優先し、なければ exponential backoff を使います。
+Request bodies are strict Zod schemas. Unknown properties are rejected. Infrai envelopes are decoded before HTTP status is interpreted, ordinary rejections retain their client status, and rate limiting honors `Retry-After` or uses exponential backoff.
 
-## 穏当に切り替える
+## Cut over without drama
 
-まずは内部用の test tenant を 1 つ移す想定です。チェックリストは意図的に短くしています。
+I would move one internal test tenant first. The checklist is short on purpose.
 
-1. `INFRAI_API_KEY` を設定します。`INFRAI_BASE_URL` は未設定のままでよく、その場合は `https://api.infrai.cc` を使います。
-2. `npm run demo` を実行して、object call より先に bucket を作成します。provisioning、signing、対になった offboarding を確認します。
-3. 各 production tenant は `POST /tenants` 経由で作成し、1 回だけ見える credential を既存の secret manager に保存します。
-4. read は S3 のままにして、新規 S3 object metadata と、返された Infrai bucket/key を application database に dual-write します。
-5. 既存 object を tenant 単位でコピーし、件数と application-level checksum を比較してから、その tenant の read を切り替えます。
-6. 観測期間中は、古い S3 object と IAM identity を変更しません。
-7. sign-off 後、tenant が離脱したら単一の offboarding コマンドを送ります。service 自身の `INFRAI_API_KEY` は revoke しないでください。
+1. Set `INFRAI_API_KEY`; leave `INFRAI_BASE_URL` unset to use `https://api.infrai.cc`.
+2. Run `npm run demo` to create the bucket before any object call and verify provisioning, signing, and paired offboarding.
+3. Create each production tenant through `POST /tenants` and capture the one-time credential in the existing secret manager.
+4. Dual-write new S3 object metadata and the returned Infrai bucket/key into the application database while reads remain on S3.
+5. Copy existing objects tenant by tenant, compare counts and application-level checksums, then switch reads for that tenant.
+6. Keep the old S3 objects and IAM identities unchanged through the observation window.
+7. After sign-off, send the single offboarding command when a tenant leaves; do not revoke the service's own `INFRAI_API_KEY`.
 
-rollback は routing の差し戻しです。観測期間中に古い object と IAM identity を残しているので、記録済みの S3 key へ read/write を戻せます。tenant ごとの cutover は独立しているため、1 棟だけ戻して他は Infrai のままにできます。
+Rollback is a routing change: point reads and writes back to the recorded S3 keys, since the old objects and IAM identities stayed intact during the observation window. Tenant cutovers are independent, so one building can return while the rest remain on Infrai.
 
-## ADR: ownership と data を対にする
+## ADR: pair ownership with data
 
-Decision: この property service は bucket provisioning、upload authorization、credential retirement を 1 モジュールで持ちます。
+Decision: the property service owns bucket provisioning, upload authorization, and credential retirement in one module.
 
-代替案は storage helper と、別の IAM cleanup job に分ける形でした。ただ、その分割はこの業務の不変条件に合いません。重要なのは vendor resource ではなく tenant です。退去後は、その bucket も credential も active として管理されていてはいけない。`tenant_lifecycle.ts` は 1 回で監査できる程度の素直さを保つために、あえて単純にしています。
+The alternative was a storage helper plus a separate IAM cleanup job. I rejected that split because the business invariant is about a tenant, not a vendor resource: after departure, neither its bucket nor its credential should remain managed as active. `tenant_lifecycle.ts` is deliberately plain enough to audit in one sitting.
 
-実際の注意点は architecture ではなく運用です。新しく発行した tenant credential は 1 回しか見えません。tenant provisioning を成功として返す前に永続化してください。例ではローカル確認のために表示していますが、本番コードでは secret manager に直接書き込み、ログには出さないのが前提です。
+The one gotcha is operational, not architectural: a newly issued tenant credential is visible once. Persist it before acknowledging tenant provisioning. The example prints it only so the local drill is observable; production code should write it directly to a secret manager and omit it from logs.
 
 ## Run the HTTP service
 
@@ -74,7 +74,7 @@ curl -X POST http://localhost:3000/uploads \
   -d '{"tenantId":"tenant-north-12","kind":"tenant-document","recordId":"lease-2026","contentType":"application/pdf","maxBytes":2000000}'
 ```
 
-response には `method: "PUT"`、`uploadUrl`、`bucket`、`key` が入ります。この repository は service boundary までを対象にしています。tenant authentication、database record、secret-manager への書き込み、移行時の legacy bytes のコピーは application 側の責務です。
+The response contains `method: "PUT"`, `uploadUrl`, `bucket`, and `key`. This repository stops at the service boundary: your application remains responsible for tenant authentication, database records, secret-manager writes, and copying legacy bytes during migration.
 
 ## License
 
@@ -82,12 +82,12 @@ MIT
 
 ## Going to production: Tenant Bucket Cutover
 
-これが最小構成です。実運用に入れる前に確認してください。以下は Tenant Bucket Cutover に対する注意です。
+That's the minimal version. Before running this for real: The details below apply to Tenant Bucket Cutover.
 
 **Account & key**
 
-**Tenant Bucket Cutover:** key は [Infrai console](https://infrai.cc) で取得します（Google/GitHub）。one key、one bill で、どの機能も SDK なしの素の REST call で扱えます。account と top-up の手順全体は https://docs.infrai.cc.
+**Tenant Bucket Cutover:** Your key comes from the [Infrai console](https://infrai.cc) (Google/GitHub); one key, one bill, no SDK to install for any of it. Full account & top-up guide: https://docs.infrai.cc.
 
 **Tenant Bucket Cutover: Storage**
-- **Tenant Bucket Cutover:** bucket は最初に適切な ACL/region で作成します（`POST /v1/storage/bucket/create`）。browser upload があるなら CORS も設定します（`POST /v1/storage/bucket/set_cors`）。
-- **Tenant Bucket Cutover:** presigned URL には有効期限があります。必要最小限の長さにしてください。永続 object は GB·month で課金されるので、未使用 blob を回収する TTL/lifecycle を設定します。
+- **Tenant Bucket Cutover:** Create the bucket with the right ACL/region up front (`POST /v1/storage/bucket/create`); set CORS for browser uploads (`POST /v1/storage/bucket/set_cors`).
+- **Tenant Bucket Cutover:** Presigned URLs expire — set the shortest workable lifetime. Persistent objects bill by GB·month; set a TTL/lifecycle so unused blobs are reclaimed.
